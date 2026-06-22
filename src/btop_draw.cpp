@@ -1662,16 +1662,36 @@ namespace Lms {
 		line++;
 
 		//? Models loaded header
-		write_line(line, 2, Fx::ub + Theme::c("title") + "Models Loaded ("
-			+ Theme::c("main_fg") + std::to_string(lms.models.size()) + Theme::c("title") + "):");
+		//? Count unique model names (LM Studio may report multiple instances per model)
+		{ vector<string> names;
+		  for (const auto& m : lms.models) names.push_back(m.name);
+		  std::sort(names.begin(), names.end());
+		  names.erase(std::unique(names.begin(), names.end()), names.end());
+		  write_line(line, 2, Fx::ub + Theme::c("title") + "Models Loaded ("
+			+ Theme::c("main_fg") + std::to_string(names.size()) + Theme::c("title") + "):");
+		}
 		line++;
 
 		if (lms.models.empty()) {
 			write_line(line, 4, Theme::c("lms_idle") + "(none)");
 			line++;
 		} else {
-			for (size_t i = 0; i < lms.models.size() and line + 1 < height; i++) {
-				const auto& m = lms.models[i];
+			// Group instances by name (LM Studio may load multiple instances of one model,
+			// reported as distinct entries with a ":N" identifier suffix).
+			struct group { string name; int count = 0; int64_t ttl_ms = 0; string status; int queued = 0; };
+			vector<group> groups;
+			for (const auto& m : lms.models) {
+				group* g = nullptr;
+				for (auto& gg : groups) if (gg.name == m.name) { g = &gg; break; }
+				if (not g) { groups.push_back({m.name, 0, 0, m.status, 0}); g = &groups.back(); }
+				g->count++;
+				if (m.ttl_ms > g->ttl_ms) g->ttl_ms = m.ttl_ms;  // show the longest remaining TTL
+				if (m.status != "idle") g->status = m.status;    // busy if any instance is busy
+				g->queued += m.queued;
+			}
+
+			for (size_t i = 0; i < groups.size() and line + 1 < height; i++) {
+				const auto& m = groups[i];
 				int ttl_sec = (int)(m.ttl_ms / 1000);
 				string ttl_str;
 				if (ttl_sec <= 0)
@@ -1687,8 +1707,10 @@ namespace Lms {
 				string status_color = (m.status == "idle") ? Theme::c("lms_idle") : Theme::c("lms_busy");
 
 				string s = status_color + status_icon + " "
-					+ Theme::c("main_fg") + m.name
-					+ Theme::c("lms_idle") + "  [TTL: " + Theme::c("main_fg") + ttl_str
+					+ Theme::c("main_fg") + m.name;
+				if (m.count > 1)
+					s += Theme::c("lms_busy") + " \xc3\x97" + std::to_string(m.count);  // ×N
+				s += Theme::c("lms_idle") + "  [TTL: " + Theme::c("main_fg") + ttl_str
 					+ Theme::c("lms_idle") + "]";
 				if (m.queued > 0) {
 					s += Theme::c("lms_busy") + "  queued: " + std::to_string(m.queued);
