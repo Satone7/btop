@@ -1618,8 +1618,13 @@ namespace Lms {
 			string s;
 			const string sep = Theme::c("title") + " \xe2\x94\x82 ";  // │
 			if (not lms.active_requests.empty()) {
+				// Concurrent count prefix (if more than one in-flight)
+				int active = lms.active_request_count;
+				if (active > 1)
+					s += Theme::c("lms_busy") + Fx::b + std::to_string(active) + "x " + Fx::ub + Theme::c("title") + "concurrent ";
+
 				const auto& req = lms.active_requests.back();
-				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + req.id.substr(0, 16) + Fx::ub;
+				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + req.id.substr(0, 12) + Fx::ub;
 
 				if (req.phase == 1) {
 					//? Prefilling: show prefill progress + input tokens
@@ -1631,8 +1636,6 @@ namespace Lms {
 					//? Generating: show input tokens + generation rate
 					if (req.prompt_tokens > 0)
 						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
-					if (req.prompt_tps > 0)
-						s += sep + Theme::c("title") + "prefill " + Theme::c("main_fg") + std::to_string((int)req.prompt_tps) + " tok/s";
 					s += sep + Theme::c("lms_status") + "gen ";
 					if (req.generation_tps > 0)
 						s += Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";

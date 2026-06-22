@@ -3253,31 +3253,46 @@ namespace Lms {
 			}
 		}
 
-		void parse_log_requests(const string& log_path, vector<lms_request_info>& requests) {
-			// Single current-request state (LM Studio processes sequentially per slot,
-			// and slot/task IDs don't correlate with chatcmpl IDs, so we track one request).
-			static lms_request_info cur;
-			static bool has_cur = false;
-			static double last_gen_tps = 0;   // rolling estimate for in-flight generation
+		void parse_log_requests(const string& log_path, lms_info& info) {
+			// Per-slot tracking: LM Studio runs concurrent requests on separate slots
+			// (slot id 0..N). Every "slot update_slots: id N | ..." / "slot release: id N | ..."
+			// line names its slot, so we key request state by slot id to support concurrency.
+			static std::unordered_map<int, lms_request_info> slots;
+			static std::unordered_map<int, uint64_t> done_times;  // slot -> completion timestamp
 			static int req_counter = 0;
-			static uint64_t done_time = 0;    // timestamp when current request completed
+			static double last_gen_tps = 0;          // rolling estimate for in-flight generation
+			static int last_slot = -1;               // most recently active slot
+			// eval-time lines carry no slot id; attribute them to the next releasing slot
+			static int pending_prompt_tokens = -1; static double pending_prompt_tps = -1;
+			static int pending_gen_tokens = -1; static double pending_gen_tps = -1;
 
-			//? Clear a completed request after a short delay so the panel returns to idle
-			if (has_cur and cur.phase == 3 and done_time > 0 and (time_ms() - done_time) > 6000) {
-				cur = {};
-				has_cur = false;
-				done_time = 0;
+			auto& requests = info.active_requests;
+			uint64_t now = time_ms();
+
+			//? Expire completed slots after 6s so the panel returns to idle
+			for (auto it = slots.begin(); it != slots.end(); ) {
+				auto dt = done_times.find(it->first);
+				if (it->second.phase == 3 and dt != done_times.end() and (now - dt->second) > 6000) {
+					it = slots.erase(it);
+					done_times.erase(it == slots.begin() ? done_times.end() : prev(done_times.end()));
+				} else {
+					++it;
+				}
 			}
 
 			ifstream f(log_path);
-			if (not f.good()) return;
+			if (not f.good()) {
+				requests.clear();
+				info.active_request_count = 0;
+				return;
+			}
 
 			if (log_last_file != log_path) {
 				log_last_pos = 0;
 				log_last_file = log_path;
-				cur = {};
-				has_cur = false;
-				done_time = 0;
+				slots.clear();
+				done_times.clear();
+				last_slot = -1;
 			}
 
 			f.seekg(0, std::ios::end);
@@ -3285,9 +3300,8 @@ namespace Lms {
 			if (file_size <= log_last_pos) {
 				if (file_size < log_last_pos) {
 					log_last_pos = 0;
-					cur = {};
-					has_cur = false;
-					done_time = 0;
+					slots.clear();
+					done_times.clear();
 				}
 			}
 			if (file_size - log_last_pos > 65536) {
@@ -3302,7 +3316,6 @@ namespace Lms {
 			}
 			log_last_pos = file_size;
 
-			// Helper: parse a double after "key" in the line
 			auto parse_double_after = [](const string& l, const string& key) -> double {
 				auto p = l.find(key);
 				if (p == string::npos) return -1.0;
@@ -3321,10 +3334,18 @@ namespace Lms {
 				auto [ptr, ec] = std::from_chars(l.data() + p, l.data() + l.size(), v);
 				return (ec == std::errc{}) ? v : -1;
 			};
-			// Extract the N tokens and T tps from an "... time = X ms / N tokens (... T tokens per second)" line
+			// Extract slot id from a "slot ...: id N |" line; -1 if absent
+			auto slot_id_of = [](const string& l) -> int {
+				auto p = l.find("id ");
+				if (p == string::npos) return -1;
+				p += 3;
+				while (p < l.size() and l[p] == ' ') p++;
+				int v = 0;
+				auto [ptr, ec] = std::from_chars(l.data() + p, l.data() + l.size(), v);
+				return (ec == std::errc{}) ? v : -1;
+			};
 			auto parse_eval_line = [](const string& l, int& out_tokens, double& out_tps) {
 				out_tokens = -1; out_tps = -1.0;
-				// tokens count: after "/ " and before " tokens"
 				auto slash = l.find('/');
 				if (slash != string::npos) {
 					size_t s = slash + 1;
@@ -3333,13 +3354,12 @@ namespace Lms {
 					auto [ptr, ec] = std::from_chars(l.data() + s, l.data() + l.size(), v);
 					if (ec == std::errc{}) out_tokens = v;
 				}
-				// tps: number immediately before "tokens per second" (skip intervening spaces)
 				auto tps_marker = l.find("tokens per second");
 				if (tps_marker != string::npos) {
 					size_t e = tps_marker;
-					while (e > 0 and l[e - 1] == ' ') e--;           // skip trailing spaces
+					while (e > 0 and l[e - 1] == ' ') e--;
 					size_t s = e;
-					while (s > 0 and (std::isdigit(l[s - 1]) or l[s - 1] == '.')) s--;  // walk over number
+					while (s > 0 and (std::isdigit(l[s - 1]) or l[s - 1] == '.')) s--;
 					if (s < e) {
 						double v = 0;
 						auto [ptr, ec] = std::from_chars(l.data() + s, l.data() + e, v);
@@ -3349,85 +3369,91 @@ namespace Lms {
 			};
 
 			for (const auto& l : new_lines) {
-				//? New request: "new prompt" marks the start of a fresh prompt processing
-				if (l.find("new prompt") != string::npos or l.find("cache reuse is not supported") != string::npos) {
-					if (not has_cur or cur.phase >= 3) {  // start fresh if idle/done
-						req_counter++;
-						cur = {};
-						cur.id = "req-" + std::to_string(req_counter);
-						cur.active = true;
-						cur.phase = 1;  // prefilling
-						has_cur = true;
-					}
+				int sid = slot_id_of(l);
+
+				//? New request on a slot
+				if ((l.find("new prompt") != string::npos or l.find("cache reuse is not supported") != string::npos)
+				    and sid >= 0) {
+					req_counter++;
+					auto& r = slots[sid];
+					r = {};
+					r.id = "req-" + std::to_string(req_counter);
+					r.active = true;
+					r.phase = 1;
+					done_times.erase(sid);
+					last_slot = sid;
 				}
 
-				//? Prefill progress: "prompt processing progress, ... progress = 0.833"
-				auto prog_pos = l.find("prompt processing progress");
-				if (prog_pos != string::npos and has_cur) {
+				//? Prefill progress
+				if (l.find("prompt processing progress") != string::npos and sid >= 0) {
 					double prog = parse_double_after(l, "progress =");
-					if (prog >= 0) {
-						cur.prompt_progress = prog;
-						cur.phase = 1;  // prefilling
-						cur.active = true;
-					}
+					auto& r = slots[sid];
+					if (prog >= 0) { r.prompt_progress = prog; r.phase = 1; r.active = true; }
+					last_slot = sid;
 				}
 
-				//? Prefill done + input token count: "prompt processing done, n_tokens = N"
-				if (l.find("prompt processing done") != string::npos and has_cur) {
+				//? Prefill done + input tokens
+				if (l.find("prompt processing done") != string::npos and sid >= 0) {
 					int n = parse_int_after(l, "n_tokens =");
-					if (n > 0) cur.prompt_tokens = n;
-					cur.prompt_progress = 1.0;
-					cur.phase = 2;  // generating
+					auto& r = slots[sid];
+					if (n > 0) r.prompt_tokens = n;
+					r.prompt_progress = 1.0;
+					r.phase = 2;
+					last_slot = sid;
 				}
 
-				//? Prompt eval (prefill) time: "prompt eval time = X ms / N tokens (... T tok/s)"
-				if (l.find("prompt eval time") != string::npos and has_cur) {
+				//? Prompt eval time (no slot id on line) → pending
+				if (l.find("prompt eval time") != string::npos) {
 					int tok; double tps;
 					parse_eval_line(l, tok, tps);
-					if (tok > 0) cur.prompt_tokens = tok;
-					if (tps > 0) cur.prompt_tps = tps;
+					if (tok > 0) pending_prompt_tokens = tok;
+					if (tps > 0) pending_prompt_tps = tps;
 				}
 
-				//? Generation eval time: "eval time = X ms / N tokens (... T tok/s)" (NOT "prompt eval time")
-				//? Generation eval time: "eval time = X ms / N tokens (... T tok/s)" (NOT "prompt eval time")
+				//? Generation eval time (no slot id) → pending + rolling estimate
 				if (l.find("prompt eval time") == string::npos and l.find("eval time =") != string::npos) {
 					int tok; double tps;
 					parse_eval_line(l, tok, tps);
-					// Always update the rolling estimate (historical data, useful for in-flight display)
 					if (tps > 0) last_gen_tps = tps;
-					if (has_cur) {
-						if (tok > 0) cur.completion_tokens = tok;
-						if (tps > 0) cur.generation_tps = tps;
-					}
+					if (tok > 0) pending_gen_tokens = tok;
+					if (tps > 0) pending_gen_tps = tps;
 				}
 
-				//? Request complete: "stop processing: n_tokens = N"
-				if (l.find("stop processing") != string::npos and has_cur) {
+				//? Request complete: "stop processing" (slot release) → apply pendings
+				if (l.find("stop processing") != string::npos and sid >= 0) {
+					auto& r = slots[sid];
 					int n = parse_int_after(l, "n_tokens =");
-					if (n > 0) cur.total_tokens = n;
-					cur.active = false;
-					cur.phase = 3;  // done
-					done_time = time_ms();
-				}
-
-				//? Final usage JSON fallback: "prompt_tokens": N / "completion_tokens": N
-				if (l.find("\"prompt_tokens\"") != string::npos and has_cur) {
-					int v = parse_int_after(l, "\"prompt_tokens\":");
-					if (v >= 0) cur.prompt_tokens = v;
-				}
-				if (l.find("\"completion_tokens\"") != string::npos and has_cur) {
-					int v = parse_int_after(l, "\"completion_tokens\":");
-					if (v >= 0) cur.completion_tokens = v;
+					if (n > 0) r.total_tokens = n;
+					if (pending_prompt_tokens > 0) r.prompt_tokens = pending_prompt_tokens;
+					if (pending_prompt_tps > 0) r.prompt_tps = pending_prompt_tps;
+					if (pending_gen_tokens > 0) r.completion_tokens = pending_gen_tokens;
+					if (pending_gen_tps > 0) r.generation_tps = pending_gen_tps;
+					r.active = false;
+					r.phase = 3;
+					done_times[sid] = now;
+					pending_prompt_tokens = pending_gen_tokens = -1;
+					pending_prompt_tps = pending_gen_tps = -1;
+					last_slot = sid;
 				}
 			}
 
-			// Populate output with the single current/last request
+			//? Build output: all active slots, plus most-recent done slot if nothing active
 			requests.clear();
-			if (has_cur) {
-				// Carry forward rolling gen estimate for in-flight generation display
-				if (cur.phase == 2 and cur.generation_tps == 0 and last_gen_tps > 0)
-					cur.generation_tps = last_gen_tps;
-				requests.push_back(cur);
+			int active_count = 0;
+			for (auto& [sid, r] : slots) {
+				if (r.phase == 1 or r.phase == 2) {
+					active_count++;
+					if (r.phase == 2 and r.generation_tps == 0 and last_gen_tps > 0)
+						r.generation_tps = last_gen_tps;
+					requests.push_back(r);
+				}
+			}
+			info.active_request_count = active_count;
+
+			if (requests.empty() and last_slot >= 0) {
+				auto it = slots.find(last_slot);
+				if (it != slots.end() and it->second.phase == 3)
+					requests.push_back(it->second);
 			}
 		}
 	}
@@ -3476,7 +3502,7 @@ namespace Lms {
 
 		// Active requests from server log
 		string log_path = get_log_path();
-		parse_log_requests(log_path, current_lms.active_requests);
+		parse_log_requests(log_path, current_lms);
 
 		// Fallback: if the log parser has no current request but a model reports
 		// active processing (lms ps --json status != idle), show a lightweight indicator.
@@ -3490,6 +3516,7 @@ namespace Lms {
 					if (m.queued > 0)
 						req.completion_tokens = m.queued;
 					current_lms.active_requests.push_back(req);
+					current_lms.active_request_count = 1;
 					break;
 				}
 			}

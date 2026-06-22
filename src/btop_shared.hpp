@@ -396,6 +396,7 @@ namespace Lms {
 		string uptime;
 		vector<lms_model_info> models;
 		vector<lms_request_info> active_requests;
+		int active_request_count = 0;  // concurrent in-flight requests
 	};
 
 	extern lms_info current_lms;
