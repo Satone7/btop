@@ -359,6 +359,49 @@ namespace Net {
 	string draw(const net_info& net, bool force_redraw = false, bool data_same = false);
 }
 
+namespace Lms {
+	extern string box;
+	extern int x, y, width, height, min_width, min_height;
+	extern bool shown, redraw;
+	extern bool found;
+
+	struct lms_request_info {
+		string id;
+		string endpoint;
+		int prompt_tokens = 0;
+		int completion_tokens = 0;
+		int total_tokens = 0;
+		double prompt_tps = 0;      // prompt eval tokens per second
+		double generation_tps = 0;  // generation tokens per second
+		double prompt_progress = 0; // prefill progress 0.0-1.0
+		bool active = false;
+	};
+
+	struct lms_model_info {
+		string name;
+		string identifier;
+		string status;        // idle, processing
+		int64_t ttl_ms = 0;        // configured total TTL
+		int64_t last_used_time = 0;  // unix ms timestamp of last use
+		int queued = 0;
+		int max_context = 0;
+	};
+
+	struct lms_info {
+		int port = 1234;
+		int pid = 0;
+		string server_status;    // "Running" or ""
+		string uptime;
+		vector<lms_model_info> models;
+		vector<lms_request_info> active_requests;
+	};
+
+	extern lms_info current_lms;
+
+	auto collect(bool no_update = false) -> lms_info&;
+	string draw(const lms_info& lms, bool force_redraw = false, bool data_same = false);
+}
+
 namespace Proc {
 	extern atomic<int> numpids;
 

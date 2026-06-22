@@ -143,9 +143,9 @@ void term_resize(bool force) {
 	}
 	else return;
 #ifdef GPU_SUPPORT
-	static const array<string, 10> all_boxes = {"gpu5", "cpu", "mem", "net", "proc", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4"};
+	static const array<string, 11> all_boxes = {"gpu5", "cpu", "mem", "net", "proc", "lms", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4"};
 #else
-	static const array<string, 5> all_boxes = {"", "cpu", "mem", "net", "proc"};
+	static const array<string, 6> all_boxes = {"", "cpu", "mem", "net", "proc", "lms"};
 #endif
 	Global::resized = true;
 	if (Runner::active) Runner::stop();
@@ -644,6 +644,21 @@ namespace Runner {
 					}
 				}
 
+			//? LMS
+			if (v_contains(conf.boxes, "lms")) {
+				try {
+					if (Global::debug) debug_timer("lms", collect_begin);
+					auto lms = Lms::collect(conf.no_update);
+					if (Global::debug) debug_timer("lms", draw_begin);
+					if (Lms::found and not pause_output)
+						output += Lms::draw(lms, conf.force_redraw, conf.no_update);
+					if (Global::debug) debug_timer("lms", draw_done);
+				}
+				catch (const std::exception& e) {
+					throw std::runtime_error("Lms:: -> " + string{e.what()});
+				}
+			}
+
 			}
 			catch (const std::exception& e) {
 				Global::exit_error_msg = fmt::format("Exception in runner thread -> {}", e.what());
@@ -1096,7 +1111,7 @@ static auto configure_tty_mode(std::optional<bool> force_tty) {
 
 	//? Print out box outlines
 	const bool term_sync = Config::getB("terminal_sync");
-	cout << (term_sync ? Term::sync_start : "") << Cpu::box << Mem::box << Net::box << Proc::box << (term_sync ? Term::sync_end : "") << flush;
+	cout << (term_sync ? Term::sync_start : "") << Cpu::box << Mem::box << Net::box << Proc::box << Lms::box << (term_sync ? Term::sync_end : "") << flush;
 
 
 	//? ------------------------------------------------ MAIN LOOP ----------------------------------------------------

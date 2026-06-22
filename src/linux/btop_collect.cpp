@@ -52,6 +52,7 @@ tab-size = 4
 #endif
 
 #include "../btop_config.hpp"
+#include "../btop_input.hpp"
 #include "../btop_log.hpp"
 #include "../btop_shared.hpp"
 #include "../btop_tools.hpp"
@@ -3079,6 +3080,417 @@ namespace Net {
 
 		rescale = false;
 		return net.at(selected_iface);
+	}
+}
+
+namespace Lms {
+	lms_info current_lms;
+	bool found{};
+
+	namespace {
+		string lms_home;
+		uint64_t log_last_pos{};
+		string log_last_file;
+		bool was_found{};
+
+		string get_lms_home() {
+			if (not lms_home.empty()) return lms_home;
+			const char* home = getenv("HOME");
+			if (home) {
+				lms_home = string(home) + "/.lmstudio";
+			} else {
+				lms_home = fs::path(getenv("HOME") ? getenv("HOME") : "/tmp").string() + "/.lmstudio";
+			}
+			return lms_home;
+		}
+
+		string get_log_path() {
+			auto now = time(nullptr);
+			struct tm tm_buf;
+			localtime_r(&now, &tm_buf);
+			char buf[128];
+			strftime(buf, sizeof(buf), "%Y-%m/%Y-%m-%d", &tm_buf);
+			return get_lms_home() + "/server-logs/" + buf + ".1.log";
+		}
+
+		int get_pid() {
+			// Try lock file first
+			string lock_path = get_lms_home() + "/.internal/llmster-pid.lock";
+			ifstream f(lock_path);
+			if (f.good()) {
+				string line;
+				std::getline(f, line);
+				int pid = 0;
+				auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), pid);
+				if (ec == std::errc{} and pid > 0) {
+					// Verify process exists
+					string proc_path = "/proc/" + to_string(pid);
+					if (fs::exists(proc_path)) return pid;
+				}
+			}
+			// Fallback: scan /proc for llmster
+			for (const auto& entry : fs::directory_iterator("/proc")) {
+				if (not entry.is_directory()) continue;
+				string pid_str = entry.path().filename().string();
+				if (pid_str.empty() or not std::isdigit(pid_str[0])) continue;
+				string cmdline_path = entry.path().string() + "/cmdline";
+				ifstream cf(cmdline_path);
+				if (cf.good()) {
+					string cmdline;
+					std::getline(cf, cmdline, '\0');
+					if (cmdline.contains("llmster")) {
+						int pid = 0;
+						auto [ptr, ec] = std::from_chars(pid_str.data(), pid_str.data() + pid_str.size(), pid);
+						if (ec == std::errc{}) return pid;
+					}
+				}
+			}
+			return 0;
+		}
+
+		string get_uptime(int pid) {
+			if (pid <= 0) return "";
+			// Use ps to get elapsed time
+			string cmd = "ps -o etime= -p " + to_string(pid) + " 2>/dev/null";
+			FILE* pipe = popen(cmd.c_str(), "r");
+			if (not pipe) return "";
+			char buf[64]{};
+			size_t n = fread(buf, 1, sizeof(buf)-1, pipe);
+			pclose(pipe);
+			if (n == 0) return "";
+			string result(buf, n);
+			// Trim whitespace
+			while (not result.empty() and (result.back() == '\n' or result.back() == ' '))
+				result.pop_back();
+			while (not result.empty() and result.front() == ' ')
+				result.erase(0, 1);
+			return result;
+		}
+
+		void parse_models(const string& json_str, vector<lms_model_info>& models) {
+			models.clear();
+			// Simple JSON parser — extract each object and pick known keys
+			// lms ps --json returns a JSON array of model objects
+			size_t pos = 0;
+			while ((pos = json_str.find("\"type\":\"llm\"", pos)) != string::npos
+			       or (pos = json_str.find("\"type\": \"llm\"", pos)) != string::npos) {
+				// Find enclosing braces
+				size_t start = json_str.rfind('{', pos);
+				if (start == string::npos) break;
+				int depth = 0;
+				size_t end = start;
+				for (size_t i = start; i < json_str.size(); i++) {
+					if (json_str[i] == '{') depth++;
+					else if (json_str[i] == '}') depth--;
+					if (depth == 0) { end = i; break; }
+				}
+				if (end <= start) { pos++; continue; }
+				string obj = json_str.substr(start, end - start + 1);
+
+				lms_model_info m;
+				// displayName
+				auto extract_str = [&](const string& key) -> string {
+					string k1 = "\"" + key + "\":\"";
+					string k2 = "\"" + key + "\": \"";
+					size_t p = obj.find(k1);
+					if (p == string::npos) p = obj.find(k2);
+					if (p == string::npos) return "";
+					p = obj.find('"', p + key.size() + 3);
+					if (p == string::npos) return "";
+					p++; // skip the opening quote
+					size_t e = obj.find('"', p);
+					if (e == string::npos) return "";
+					return obj.substr(p, e - p);
+				};
+				auto extract_int = [&](const string& key) -> int64_t {
+					string k1 = "\"" + key + "\":";
+					string k2 = "\"" + key + "\": ";
+					size_t p = obj.find(k1);
+					if (p == string::npos) p = obj.find(k2);
+					if (p == string::npos) return 0;
+					p += key.size() + 3;
+					if (obj[p] == ' ') p++;
+					size_t e = p;
+					while (e < obj.size() and (std::isdigit(obj[e]) or obj[e] == '-' or obj[e] == '.')) e++;
+					if (e == p) {
+						// Check for string number
+						if (obj[p] == '"') { p++; e = obj.find('"', p); }
+						else return 0;
+					}
+					string num = obj.substr(p, e - p);
+					int64_t val = 0;
+					auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
+					return (ec == std::errc{}) ? val : 0;
+				};
+
+				m.name = extract_str("displayName");
+				m.identifier = extract_str("identifier");
+				m.status = extract_str("status");
+				m.ttl_ms = extract_int("ttlMs");
+				m.last_used_time = extract_int("lastUsedTime");
+				m.queued = (int)extract_int("queued");
+				m.max_context = (int)extract_int("maxContextLength");
+
+				// Compute remaining TTL: ttl_ms - (now - last_used_time)
+				if (m.ttl_ms > 0 and m.last_used_time > 0) {
+					int64_t now_ms = (int64_t)time_ms();
+					int64_t remaining = m.ttl_ms - (now_ms - m.last_used_time);
+					m.ttl_ms = max(int64_t(0), remaining);
+				}
+
+				if (not m.name.empty()) models.push_back(std::move(m));
+				pos = end + 1;
+			}
+		}
+
+		void parse_log_requests(const string& log_path, vector<lms_request_info>& requests) {
+			// Persistent state: active request count and current request info
+			static int active_count = 0;
+			static lms_request_info current_req;
+			static bool current_req_active = false;
+
+			ifstream f(log_path);
+			if (not f.good()) return;
+
+			// Only read new content since last position
+			if (log_last_file != log_path) {
+				log_last_pos = 0;
+				log_last_file = log_path;
+				active_count = 0;
+				current_req = {};
+				current_req_active = false;
+			}
+
+			f.seekg(0, std::ios::end);
+			auto file_size = (uint64_t)f.tellg();
+			if (file_size <= log_last_pos) {
+				if (file_size < log_last_pos) {
+					log_last_pos = 0;
+					active_count = 0;
+					current_req = {};
+					current_req_active = false;
+				}
+			}
+			if (file_size - log_last_pos > 65536) {
+				log_last_pos = file_size > 65536 ? file_size - 65536 : 0;
+				active_count = 0;
+				current_req = {};
+				current_req_active = false;
+			}
+			f.seekg((long)log_last_pos);
+			string line;
+			vector<string> new_lines;
+			while (std::getline(f, line)) {
+				if (line.empty()) continue;
+				new_lines.push_back(line);
+			}
+			log_last_pos = file_size;
+
+			// Parse request data from new log lines
+			// Real log format:
+			//   "Received request: POST to /v1/chat/completions"  → new request
+			//   "[model] Prompt processing progress: X%"           → prefill progress
+			//   "slot print_timing: ... eval time = ..."           → generation TPS
+			//   "slot print_timing: ... prompt eval time = ..."    → prompt TPS
+			//   "slot ... stop processing: n_tokens = N"           → request complete
+			//   "\"prompt_tokens\": N," / "\"completion_tokens\": N," → token counts
+			for (const auto& l : new_lines) {
+				// New request received (check both /v1/messages and /v1/chat/completions)
+				if (l.find("Received request: POST to /v1/") != string::npos) {
+					active_count++;
+					if (not current_req_active) {
+						current_req = {};
+						current_req.id = "req-" + std::to_string(active_count);
+						current_req.active = true;
+						current_req_active = true;
+					}
+				}
+
+				// Prompt processing progress (format: "Prompt processing progress: 73.3%")
+				auto prog_pos = l.find("Prompt processing progress:");
+				if (prog_pos != string::npos) {
+					// Find the percentage value after the colon
+					size_t colon = l.find(':', prog_pos);
+					if (colon != string::npos) {
+						size_t pct_start = colon + 1;
+						while (pct_start < l.size() and l[pct_start] == ' ') pct_start++;
+						size_t pct_end = l.find('%', pct_start);
+						if (pct_end != string::npos and pct_end > pct_start) {
+							string pct_str = l.substr(pct_start, pct_end - pct_start);
+							double pct = 0;
+							auto [ptr, ec] = std::from_chars(pct_str.data(), pct_str.data() + pct_str.size(), pct);
+							if (ec == std::errc{} and current_req_active) {
+								current_req.prompt_progress = pct / 100.0;
+								current_req.active = true;
+							}
+						}
+					}
+				}
+
+				// Stop processing → request complete (format: "stop processing: n_tokens = N")
+				auto stop_pos = l.find("stop processing");
+				if (stop_pos != string::npos) {
+					if (active_count > 0) active_count--;
+					if (current_req_active) {
+						current_req.active = false;
+						current_req_active = false;
+					}
+					// Extract n_tokens
+					auto tok_pos = l.find("n_tokens = ");
+					if (tok_pos != string::npos) {
+						size_t ns = tok_pos + 11;
+						size_t ne = ns;
+						while (ne < l.size() and std::isdigit(l[ne])) ne++;
+						if (ne > ns) {
+							int val = 0;
+							string num = l.substr(ns, ne - ns);
+							auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
+							if (ec == std::errc{})
+								current_req.completion_tokens = val;
+						}
+					}
+				}
+
+				// Generation eval time (tokens per second) — skip "prompt eval time"
+				if (l.find("prompt eval time") == string::npos) {
+					auto eval_pos = l.find("eval time =");
+					if (eval_pos != string::npos) {
+						auto tps_pos = l.find("tokens per second", eval_pos);
+						if (tps_pos != string::npos) {
+							size_t num_end = l.rfind(' ', tps_pos - 2);
+							size_t num_start = l.rfind(' ', num_end - 1) + 1;
+							if (num_start != string::npos and num_end != string::npos) {
+								double tps = 0;
+								string tps_str = l.substr(num_start, num_end - num_start);
+								auto [ptr, ec] = std::from_chars(tps_str.data(), tps_str.data() + tps_str.size(), tps);
+								if (ec == std::errc{} and current_req_active) {
+									current_req.generation_tps = tps;
+									current_req.active = true;
+								}
+							}
+						}
+					}
+				}
+
+				// JSON token counts: "prompt_tokens": N, / "completion_tokens": N,
+				for (const string key : {"\"completion_tokens\"", "\"prompt_tokens\"", "\"total_tokens\""}) {
+					auto key_pos = l.find(key + ":");
+					if (key_pos != string::npos) {
+						size_t ns = key_pos + key.size() + 1;
+						while (ns < l.size() and (l[ns] == ' ' or l[ns] == ',')) ns++;
+						size_t ne = ns;
+						while (ne < l.size() and std::isdigit(l[ne])) ne++;
+						if (ne > ns) {
+							int val = 0;
+							string num = l.substr(ns, ne - ns);
+							auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
+							if (ec == std::errc{}) {
+								if (key == "\"prompt_tokens\"") current_req.prompt_tokens = val;
+								else if (key == "\"completion_tokens\"") current_req.completion_tokens = val;
+								else if (key == "\"total_tokens\"") current_req.total_tokens = val;
+							}
+						}
+					}
+				}
+			}
+
+			// Populate output: show the current request if active, or count of queued
+			requests.clear();
+			if (current_req_active and not current_req.id.empty()) {
+				requests.push_back(current_req);
+			}
+			// If no current active request but there are queued ones, add a placeholder
+			if (requests.empty() and active_count > 0) {
+				lms_request_info placeholder;
+				placeholder.id = std::to_string(active_count) + " active";
+				placeholder.active = true;
+				requests.push_back(placeholder);
+			}
+		}
+	}
+
+	auto collect(bool no_update) -> lms_info& {
+		if (Runner::stopping or (no_update and found)) return current_lms;
+
+		int pid = get_pid();
+		if (pid <= 0) {
+			if (was_found) {
+				// LM Studio was running, now stopped — trigger redraw
+				found = false;
+				was_found = false;
+				current_lms = {};
+				Global::resized = true;
+				Input::interrupt();
+			}
+			found = false;
+			return current_lms;
+		}
+
+		current_lms.pid = pid;
+		current_lms.server_status = "Running";
+
+		// Port from http-server-config.json or default
+		if (current_lms.port == 0) current_lms.port = 1234;
+
+		// Uptime
+		current_lms.uptime = get_uptime(pid);
+
+		// Models from lms ps --json
+		string lms_bin = get_lms_home() + "/bin/lms";
+		string cmd = lms_bin + " ps --json 2>/dev/null";
+		FILE* pipe = popen(cmd.c_str(), "r");
+		if (pipe) {
+			string json_output;
+			char buf[4096];
+			while (size_t n = fread(buf, 1, sizeof(buf), pipe)) {
+				json_output.append(buf, n);
+			}
+			pclose(pipe);
+			if (not json_output.empty()) {
+				parse_models(json_output, current_lms.models);
+			}
+		}
+
+		// Active requests from server log
+		string log_path = get_log_path();
+		parse_log_requests(log_path, current_lms.active_requests);
+
+		// Fallback: detect active requests from model status in lms ps --json
+		if (current_lms.active_requests.empty()) {
+			for (const auto& m : current_lms.models) {
+				if (m.status != "idle" or m.queued > 0) {
+					lms_request_info req;
+					req.id = m.name;
+					req.active = true;
+					if (m.queued > 0)
+						req.completion_tokens = m.queued;  // abuse field for queued count
+					current_lms.active_requests.push_back(req);
+					break;
+				}
+			}
+		}
+
+		// Trigger resize if model count changed (box height needs update)
+		{ static size_t last_model_count = 0;
+		  if (current_lms.models.size() != last_model_count) {
+			last_model_count = current_lms.models.size();
+			if (was_found) {
+				Global::resized = true;
+				Input::interrupt();
+			}
+		  }
+		}
+
+		if (not was_found) {
+			found = true;
+			was_found = true;
+			Global::resized = true;
+			Input::interrupt();
+		}
+
+		found = true;
+		was_found = true;
+		return current_lms;
 	}
 }
 

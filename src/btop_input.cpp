@@ -243,8 +243,8 @@ namespace Input {
 					if ((intKey == 0 and Gpu::count < 5) or (intKey >= 5 and intKey - 4 > Gpu::count))
 						return;
 				#else
-				static const array<string, 10> boxes = {"", "cpu", "mem", "net", "proc"};
-					if (intKey == 0 or intKey > 4)
+				static const array<string, 10> boxes = {"", "cpu", "mem", "net", "proc", "lms"};
+					if (intKey == 0 or intKey > 5)
 						return;
 				#endif
 					atomic_wait(Runner::active);
@@ -284,6 +284,18 @@ namespace Input {
 					return;
 				} else if (is_in(key, "ctrl_r")) {
 					kill(getpid(), SIGUSR2);
+					return;
+				} else if (is_in(key, "l", "L") and not filtering) {
+					// Toggle LMS box
+					atomic_wait(Runner::active);
+					if (not Config::toggle_box("lms")) {
+						Menu::show(Menu::Menus::SizeError);
+						return;
+					}
+					Config::current_preset.reset();
+					Draw::calcSizes();
+					Draw::update_clock(true);
+					Runner::run("all", false, true);
 					return;
 				} else if (key == "mouse_release") {
 					dragging_scroll = false;

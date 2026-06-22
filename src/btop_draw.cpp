@@ -1569,6 +1569,123 @@ namespace Net {
 
 }
 
+namespace Lms {
+	int width_p = 100, height_p = 18;
+	int min_width = 36, min_height = 6;
+	int x = 1, y, width = 20, height;
+	bool shown = true, redraw = true;
+	string box;
+
+	string draw(const lms_info& lms, bool force_redraw, bool data_same) {
+		if (Runner::stopping) return "";
+		if (height <= 2 or box.empty()) return "";
+		if (force_redraw) redraw = true;
+		if (data_same and not redraw) return "";
+		string out;
+		out.reserve(width * height);
+
+		if (redraw) {
+			out = box;
+			redraw = false;
+		}
+
+		// Helper: clear one line within box bounds (prevents wrap-overflow into other columns),
+		// then reposition to write content. clear_len is bounded so it never reaches the right border.
+		int clear_len = max(0, width - 4);
+		string clear = string(clear_len, ' ');
+		auto write_line = [&](int line_y, int col, const string& content) {
+			out += Mv::to(y + line_y, x + 2) + clear;          // bounded clear
+			out += Mv::to(y + line_y, x + col) + content;      // write content
+		};
+
+		int line = 1;
+
+		//? Server status line
+		{
+			string s;
+			s += Fx::ub + Theme::c("title") + "Server: "
+				+ Theme::c("lms_status") + Fx::b + "\xe2\x97\x8f Running"
+				+ Theme::c("title") + " \xe2\x94\x82 Port: " + Theme::c("main_fg") + std::to_string(lms.port);
+			if (not lms.uptime.empty()) {
+				s += Theme::c("title") + " \xe2\x94\x82 Uptime: " + Theme::c("main_fg") + lms.uptime;
+			}
+			write_line(line, 2, s);
+		}
+		line++;
+
+		//? Active request status
+		{
+			string s;
+			if (not lms.active_requests.empty()) {
+				const auto& req = lms.active_requests.back();
+				string label = req.id.substr(0, 24);
+				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + label;
+				if (req.active) {
+					if (req.prompt_progress > 0 and req.prompt_progress < 1.0) {
+						int pct = (int)(req.prompt_progress * 100);
+						s += Theme::c("title") + " \xe2\x94\x82 Prefill: " + Theme::c("main_fg") + std::to_string(pct) + "%";
+					} else if (req.generation_tps > 0) {
+						s += Theme::c("title") + " \xe2\x94\x82 " + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+					} else {
+						s += Theme::c("title") + " \xe2\x94\x82 " + Theme::c("lms_busy") + "Processing";
+					}
+				} else {
+					s += Theme::c("title") + " \xe2\x94\x82 Completed: "
+						+ Theme::c("main_fg") + std::to_string(req.completion_tokens) + " tokens";
+					if (req.generation_tps > 0) {
+						s += Theme::c("title") + " @ " + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+					}
+				}
+			} else if (not lms.models.empty() and lms.models[0].queued > 0) {
+				s += Theme::c("lms_busy") + "Requests queued: " + Theme::c("main_fg") + std::to_string(lms.models[0].queued);
+			} else {
+				s += Theme::c("lms_idle") + "No active requests";
+			}
+			write_line(line, 2, s);
+		}
+		line++;
+
+		//? Models loaded header
+		write_line(line, 2, Fx::ub + Theme::c("title") + "Models Loaded ("
+			+ Theme::c("main_fg") + std::to_string(lms.models.size()) + Theme::c("title") + "):");
+		line++;
+
+		if (lms.models.empty()) {
+			write_line(line, 4, Theme::c("lms_idle") + "(none)");
+			line++;
+		} else {
+			for (size_t i = 0; i < lms.models.size() and line + 1 < height; i++) {
+				const auto& m = lms.models[i];
+				int ttl_sec = (int)(m.ttl_ms / 1000);
+				string ttl_str;
+				if (ttl_sec <= 0)
+					ttl_str = "\xe2\x88\x9e";  // ∞ for unlimited
+				else if (ttl_sec >= 3600)
+					ttl_str = std::to_string(ttl_sec / 3600) + "h" + std::to_string((ttl_sec % 3600) / 60) + "m";
+				else if (ttl_sec >= 60)
+					ttl_str = std::to_string(ttl_sec / 60) + "m";
+				else
+					ttl_str = std::to_string(ttl_sec) + "s";
+
+				string status_icon = (m.status == "idle") ? "\xe2\x97\x8b" : "\xe2\x97\x89";
+				string status_color = (m.status == "idle") ? Theme::c("lms_idle") : Theme::c("lms_busy");
+
+				string s = status_color + status_icon + " "
+					+ Theme::c("main_fg") + m.name
+					+ Theme::c("lms_idle") + "  [TTL: " + Theme::c("main_fg") + ttl_str
+					+ Theme::c("lms_idle") + "]";
+				if (m.queued > 0) {
+					s += Theme::c("lms_busy") + "  queued: " + std::to_string(m.queued);
+				}
+				write_line(line, 4, s);
+				line++;
+			}
+		}
+
+		return out + Fx::reset;
+	}
+}
+
 namespace Proc {
 	int width_p = 55, height_p = 68;
 	int min_width = 44, min_height = 16;
@@ -2227,6 +2344,7 @@ namespace Draw {
 		Mem::box.clear();
 		Net::box.clear();
 		Proc::box.clear();
+		Lms::box.clear();
 		Global::clock.clear();
 		Global::overlay.clear();
 		Runner::pause_output = false;
@@ -2239,11 +2357,11 @@ namespace Draw {
 
 		Input::mouse_mappings.clear();
 
-		Cpu::x = Mem::x = Net::x = Proc::x = 1;
-		Cpu::y = Mem::y = Net::y = Proc::y = 1;
-		Cpu::width = Mem::width = Net::width = Proc::width = 0;
-		Cpu::height = Mem::height = Net::height = Proc::height = 0;
-		Cpu::redraw = Mem::redraw = Net::redraw = Proc::redraw = true;
+		Cpu::x = Mem::x = Net::x = Proc::x = Lms::x = 1;
+		Cpu::y = Mem::y = Net::y = Proc::y = Lms::y = 1;
+		Cpu::width = Mem::width = Net::width = Proc::width = Lms::width = 0;
+		Cpu::height = Mem::height = Net::height = Proc::height = Lms::height = 0;
+		Cpu::redraw = Mem::redraw = Net::redraw = Proc::redraw = Lms::redraw = true;
 
 		Cpu::shown = boxes.contains("cpu");
 	#ifdef GPU_SUPPORT
@@ -2271,6 +2389,15 @@ namespace Draw {
 		Mem::shown = boxes.contains("mem");
 		Net::shown = boxes.contains("net");
 		Proc::shown = boxes.contains("proc");
+		Lms::shown = boxes.contains("lms");
+
+		// Pre-compute LMS height so it can be subtracted from other boxes
+		int lms_height = 0;
+		if (Lms::shown and Lms::found) {
+			lms_height = max(Lms::min_height, 4 + (int)Lms::current_lms.models.size() * 2);
+			if (not Lms::current_lms.active_requests.empty()) lms_height += 1;
+			lms_height = min(lms_height, 12);
+		}
 
 		//* Calculate and draw cpu box outlines
 		if (Cpu::shown) {
@@ -2507,6 +2634,9 @@ namespace Draw {
 		#else
 			height = Term::height - Cpu::height;
 		#endif
+			// Make room for Lms below Proc
+			if (Lms::shown and Lms::found)
+				height -= lms_height;
 			x = proc_left ? 1 : Term::width - width + 1;
 		#ifdef GPU_SUPPORT
 			y = ((cpu_bottom and Cpu::shown) ? 1 : Cpu::height + 1) + Gpu::total_height;
@@ -2515,6 +2645,17 @@ namespace Draw {
 		#endif
 			select_max = height - 3;
 			box = createBox(x, y, width, height, Theme::c("proc_box"), true, "proc", "", 4);
+		}
+
+		//* Calculate and draw lms box outlines (directly below Proc)
+		if (Lms::shown and Lms::found) {
+			using namespace Lms;
+			// Align exactly with Proc (same x/width) so borders stack cleanly
+			x = Proc::x;
+			width = Proc::width;
+			height = lms_height;
+			y = Proc::y + Proc::height;
+			box = createBox(x, y, width, height, Theme::c("lms_box"), true, "lms", "", 5);
 		}
 	}
 }

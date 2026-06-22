@@ -98,6 +98,10 @@ namespace Theme {
 		{ "proc_banner_fg", "#ee"},
 		{ "followed_bg", "#4040b5"},
 		{ "followed_fg", "#ee"},
+		{ "lms_box", "#5b8d9e" },
+		{ "lms_status", "#6adc95" },
+		{ "lms_idle", "#60" },
+		{ "lms_busy", "#dc6a6a" },
 	};
 
 	const std::unordered_map<string, string> TTY_theme = {
@@ -149,6 +153,10 @@ namespace Theme {
 		{ "proc_banner_fg", "\x1b[97m" },
 		{ "followed_bg", "\x1b[44m" },
 		{ "followed_fg", "\x1b[97m" },
+		{ "lms_box", "\x1b[36m" },
+		{ "lms_status", "\x1b[92m" },
+		{ "lms_idle", "\x1b[90m" },
+		{ "lms_busy", "\x1b[91m" },
 	};
 
 	namespace {

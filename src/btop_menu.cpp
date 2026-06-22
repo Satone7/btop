@@ -300,6 +300,7 @@ namespace Menu {
 			#ifdef GPU_SUPPORT
 				"Or \"gpu0\" through \"gpu5\" for GPU boxes.",
 			#endif
+				"Add \"lms\" to monitor LM Studio.",
 				"Separate values with whitespace.",
 				"",
 				"Toggle between presets with key \"p\"."},
