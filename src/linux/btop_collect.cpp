@@ -3260,6 +3260,14 @@ namespace Lms {
 			static bool has_cur = false;
 			static double last_gen_tps = 0;   // rolling estimate for in-flight generation
 			static int req_counter = 0;
+			static uint64_t done_time = 0;    // timestamp when current request completed
+
+			//? Clear a completed request after a short delay so the panel returns to idle
+			if (has_cur and cur.phase == 3 and done_time > 0 and (time_ms() - done_time) > 6000) {
+				cur = {};
+				has_cur = false;
+				done_time = 0;
+			}
 
 			ifstream f(log_path);
 			if (not f.good()) return;
@@ -3269,6 +3277,7 @@ namespace Lms {
 				log_last_file = log_path;
 				cur = {};
 				has_cur = false;
+				done_time = 0;
 			}
 
 			f.seekg(0, std::ios::end);
@@ -3278,6 +3287,7 @@ namespace Lms {
 					log_last_pos = 0;
 					cur = {};
 					has_cur = false;
+					done_time = 0;
 				}
 			}
 			if (file_size - log_last_pos > 65536) {
@@ -3397,6 +3407,7 @@ namespace Lms {
 					if (n > 0) cur.total_tokens = n;
 					cur.active = false;
 					cur.phase = 3;  // done
+					done_time = time_ms();
 				}
 
 				//? Final usage JSON fallback: "prompt_tokens": N / "completion_tokens": N
