@@ -368,13 +368,15 @@ namespace Lms {
 	struct lms_request_info {
 		string id;
 		string endpoint;
-		int prompt_tokens = 0;
-		int completion_tokens = 0;
+		int prompt_tokens = 0;        // input token count
+		int completion_tokens = 0;    // output token count
 		int total_tokens = 0;
-		double prompt_tps = 0;      // prompt eval tokens per second
-		double generation_tps = 0;  // generation tokens per second
-		double prompt_progress = 0; // prefill progress 0.0-1.0
+		double prompt_tps = 0;        // prefill (prompt eval) tokens per second
+		double generation_tps = 0;    // generation tokens per second
+		double prompt_progress = 0;   // prefill progress 0.0-1.0
 		bool active = false;
+		// phase: 0=idle, 1=prefilling, 2=generating, 3=done
+		int phase = 0;
 	};
 
 	struct lms_model_info {

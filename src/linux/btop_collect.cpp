@@ -3110,7 +3110,17 @@ namespace Lms {
 			localtime_r(&now, &tm_buf);
 			char buf[128];
 			strftime(buf, sizeof(buf), "%Y-%m/%Y-%m-%d", &tm_buf);
-			return get_lms_home() + "/server-logs/" + buf + ".1.log";
+			string base = get_lms_home() + "/server-logs/" + buf;
+			// Pick the highest-numbered log file for today (.1.log, .2.log, ...) — LM Studio rotates.
+			string best = base + ".1.log";
+			uint64_t best_mtime = 0;
+			for (int n = 1; n <= 20; n++) {
+				string candidate = base + "." + std::to_string(n) + ".log";
+				if (not fs::exists(candidate)) break;
+				uint64_t mt = (uint64_t)fs::last_write_time(candidate).time_since_epoch().count();
+				if (mt >= best_mtime) { best_mtime = mt; best = candidate; }
+			}
+			return best;
 		}
 
 		int get_pid() {
@@ -3244,21 +3254,21 @@ namespace Lms {
 		}
 
 		void parse_log_requests(const string& log_path, vector<lms_request_info>& requests) {
-			// Persistent state: active request count and current request info
-			static int active_count = 0;
-			static lms_request_info current_req;
-			static bool current_req_active = false;
+			// Single current-request state (LM Studio processes sequentially per slot,
+			// and slot/task IDs don't correlate with chatcmpl IDs, so we track one request).
+			static lms_request_info cur;
+			static bool has_cur = false;
+			static double last_gen_tps = 0;   // rolling estimate for in-flight generation
+			static int req_counter = 0;
 
 			ifstream f(log_path);
 			if (not f.good()) return;
 
-			// Only read new content since last position
 			if (log_last_file != log_path) {
 				log_last_pos = 0;
 				log_last_file = log_path;
-				active_count = 0;
-				current_req = {};
-				current_req_active = false;
+				cur = {};
+				has_cur = false;
 			}
 
 			f.seekg(0, std::ios::end);
@@ -3266,16 +3276,12 @@ namespace Lms {
 			if (file_size <= log_last_pos) {
 				if (file_size < log_last_pos) {
 					log_last_pos = 0;
-					active_count = 0;
-					current_req = {};
-					current_req_active = false;
+					cur = {};
+					has_cur = false;
 				}
 			}
 			if (file_size - log_last_pos > 65536) {
 				log_last_pos = file_size > 65536 ? file_size - 65536 : 0;
-				active_count = 0;
-				current_req = {};
-				current_req_active = false;
 			}
 			f.seekg((long)log_last_pos);
 			string line;
@@ -3286,125 +3292,131 @@ namespace Lms {
 			}
 			log_last_pos = file_size;
 
-			// Parse request data from new log lines
-			// Real log format:
-			//   "Received request: POST to /v1/chat/completions"  → new request
-			//   "[model] Prompt processing progress: X%"           → prefill progress
-			//   "slot print_timing: ... eval time = ..."           → generation TPS
-			//   "slot print_timing: ... prompt eval time = ..."    → prompt TPS
-			//   "slot ... stop processing: n_tokens = N"           → request complete
-			//   "\"prompt_tokens\": N," / "\"completion_tokens\": N," → token counts
+			// Helper: parse a double after "key" in the line
+			auto parse_double_after = [](const string& l, const string& key) -> double {
+				auto p = l.find(key);
+				if (p == string::npos) return -1.0;
+				p += key.size();
+				while (p < l.size() and (l[p] == ' ' or l[p] == '=' or l[p] == ':')) p++;
+				double v = 0;
+				auto [ptr, ec] = std::from_chars(l.data() + p, l.data() + l.size(), v);
+				return (ec == std::errc{}) ? v : -1.0;
+			};
+			auto parse_int_after = [](const string& l, const string& key) -> int {
+				auto p = l.find(key);
+				if (p == string::npos) return -1;
+				p += key.size();
+				while (p < l.size() and (l[p] == ' ' or l[p] == '=' or l[p] == ':')) p++;
+				int v = 0;
+				auto [ptr, ec] = std::from_chars(l.data() + p, l.data() + l.size(), v);
+				return (ec == std::errc{}) ? v : -1;
+			};
+			// Extract the N tokens and T tps from an "... time = X ms / N tokens (... T tokens per second)" line
+			auto parse_eval_line = [](const string& l, int& out_tokens, double& out_tps) {
+				out_tokens = -1; out_tps = -1.0;
+				// tokens count: after "/ " and before " tokens"
+				auto slash = l.find('/');
+				if (slash != string::npos) {
+					size_t s = slash + 1;
+					while (s < l.size() and l[s] == ' ') s++;
+					int v = 0;
+					auto [ptr, ec] = std::from_chars(l.data() + s, l.data() + l.size(), v);
+					if (ec == std::errc{}) out_tokens = v;
+				}
+				// tps: number immediately before "tokens per second" (skip intervening spaces)
+				auto tps_marker = l.find("tokens per second");
+				if (tps_marker != string::npos) {
+					size_t e = tps_marker;
+					while (e > 0 and l[e - 1] == ' ') e--;           // skip trailing spaces
+					size_t s = e;
+					while (s > 0 and (std::isdigit(l[s - 1]) or l[s - 1] == '.')) s--;  // walk over number
+					if (s < e) {
+						double v = 0;
+						auto [ptr, ec] = std::from_chars(l.data() + s, l.data() + e, v);
+						if (ec == std::errc{}) out_tps = v;
+					}
+				}
+			};
+
 			for (const auto& l : new_lines) {
-				// New request received (check both /v1/messages and /v1/chat/completions)
-				if (l.find("Received request: POST to /v1/") != string::npos) {
-					active_count++;
-					if (not current_req_active) {
-						current_req = {};
-						current_req.id = "req-" + std::to_string(active_count);
-						current_req.active = true;
-						current_req_active = true;
+				//? New request: "new prompt" marks the start of a fresh prompt processing
+				if (l.find("new prompt") != string::npos or l.find("cache reuse is not supported") != string::npos) {
+					if (not has_cur or cur.phase >= 3) {  // start fresh if idle/done
+						req_counter++;
+						cur = {};
+						cur.id = "req-" + std::to_string(req_counter);
+						cur.active = true;
+						cur.phase = 1;  // prefilling
+						has_cur = true;
 					}
 				}
 
-				// Prompt processing progress (format: "Prompt processing progress: 73.3%")
-				auto prog_pos = l.find("Prompt processing progress:");
-				if (prog_pos != string::npos) {
-					// Find the percentage value after the colon
-					size_t colon = l.find(':', prog_pos);
-					if (colon != string::npos) {
-						size_t pct_start = colon + 1;
-						while (pct_start < l.size() and l[pct_start] == ' ') pct_start++;
-						size_t pct_end = l.find('%', pct_start);
-						if (pct_end != string::npos and pct_end > pct_start) {
-							string pct_str = l.substr(pct_start, pct_end - pct_start);
-							double pct = 0;
-							auto [ptr, ec] = std::from_chars(pct_str.data(), pct_str.data() + pct_str.size(), pct);
-							if (ec == std::errc{} and current_req_active) {
-								current_req.prompt_progress = pct / 100.0;
-								current_req.active = true;
-							}
-						}
+				//? Prefill progress: "prompt processing progress, ... progress = 0.833"
+				auto prog_pos = l.find("prompt processing progress");
+				if (prog_pos != string::npos and has_cur) {
+					double prog = parse_double_after(l, "progress =");
+					if (prog >= 0) {
+						cur.prompt_progress = prog;
+						cur.phase = 1;  // prefilling
+						cur.active = true;
 					}
 				}
 
-				// Stop processing → request complete (format: "stop processing: n_tokens = N")
-				auto stop_pos = l.find("stop processing");
-				if (stop_pos != string::npos) {
-					if (active_count > 0) active_count--;
-					if (current_req_active) {
-						current_req.active = false;
-						current_req_active = false;
-					}
-					// Extract n_tokens
-					auto tok_pos = l.find("n_tokens = ");
-					if (tok_pos != string::npos) {
-						size_t ns = tok_pos + 11;
-						size_t ne = ns;
-						while (ne < l.size() and std::isdigit(l[ne])) ne++;
-						if (ne > ns) {
-							int val = 0;
-							string num = l.substr(ns, ne - ns);
-							auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
-							if (ec == std::errc{})
-								current_req.completion_tokens = val;
-						}
+				//? Prefill done + input token count: "prompt processing done, n_tokens = N"
+				if (l.find("prompt processing done") != string::npos and has_cur) {
+					int n = parse_int_after(l, "n_tokens =");
+					if (n > 0) cur.prompt_tokens = n;
+					cur.prompt_progress = 1.0;
+					cur.phase = 2;  // generating
+				}
+
+				//? Prompt eval (prefill) time: "prompt eval time = X ms / N tokens (... T tok/s)"
+				if (l.find("prompt eval time") != string::npos and has_cur) {
+					int tok; double tps;
+					parse_eval_line(l, tok, tps);
+					if (tok > 0) cur.prompt_tokens = tok;
+					if (tps > 0) cur.prompt_tps = tps;
+				}
+
+				//? Generation eval time: "eval time = X ms / N tokens (... T tok/s)" (NOT "prompt eval time")
+				//? Generation eval time: "eval time = X ms / N tokens (... T tok/s)" (NOT "prompt eval time")
+				if (l.find("prompt eval time") == string::npos and l.find("eval time =") != string::npos) {
+					int tok; double tps;
+					parse_eval_line(l, tok, tps);
+					// Always update the rolling estimate (historical data, useful for in-flight display)
+					if (tps > 0) last_gen_tps = tps;
+					if (has_cur) {
+						if (tok > 0) cur.completion_tokens = tok;
+						if (tps > 0) cur.generation_tps = tps;
 					}
 				}
 
-				// Generation eval time (tokens per second) — skip "prompt eval time"
-				if (l.find("prompt eval time") == string::npos) {
-					auto eval_pos = l.find("eval time =");
-					if (eval_pos != string::npos) {
-						auto tps_pos = l.find("tokens per second", eval_pos);
-						if (tps_pos != string::npos) {
-							size_t num_end = l.rfind(' ', tps_pos - 2);
-							size_t num_start = l.rfind(' ', num_end - 1) + 1;
-							if (num_start != string::npos and num_end != string::npos) {
-								double tps = 0;
-								string tps_str = l.substr(num_start, num_end - num_start);
-								auto [ptr, ec] = std::from_chars(tps_str.data(), tps_str.data() + tps_str.size(), tps);
-								if (ec == std::errc{} and current_req_active) {
-									current_req.generation_tps = tps;
-									current_req.active = true;
-								}
-							}
-						}
-					}
+				//? Request complete: "stop processing: n_tokens = N"
+				if (l.find("stop processing") != string::npos and has_cur) {
+					int n = parse_int_after(l, "n_tokens =");
+					if (n > 0) cur.total_tokens = n;
+					cur.active = false;
+					cur.phase = 3;  // done
 				}
 
-				// JSON token counts: "prompt_tokens": N, / "completion_tokens": N,
-				for (const string key : {"\"completion_tokens\"", "\"prompt_tokens\"", "\"total_tokens\""}) {
-					auto key_pos = l.find(key + ":");
-					if (key_pos != string::npos) {
-						size_t ns = key_pos + key.size() + 1;
-						while (ns < l.size() and (l[ns] == ' ' or l[ns] == ',')) ns++;
-						size_t ne = ns;
-						while (ne < l.size() and std::isdigit(l[ne])) ne++;
-						if (ne > ns) {
-							int val = 0;
-							string num = l.substr(ns, ne - ns);
-							auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), val);
-							if (ec == std::errc{}) {
-								if (key == "\"prompt_tokens\"") current_req.prompt_tokens = val;
-								else if (key == "\"completion_tokens\"") current_req.completion_tokens = val;
-								else if (key == "\"total_tokens\"") current_req.total_tokens = val;
-							}
-						}
-					}
+				//? Final usage JSON fallback: "prompt_tokens": N / "completion_tokens": N
+				if (l.find("\"prompt_tokens\"") != string::npos and has_cur) {
+					int v = parse_int_after(l, "\"prompt_tokens\":");
+					if (v >= 0) cur.prompt_tokens = v;
+				}
+				if (l.find("\"completion_tokens\"") != string::npos and has_cur) {
+					int v = parse_int_after(l, "\"completion_tokens\":");
+					if (v >= 0) cur.completion_tokens = v;
 				}
 			}
 
-			// Populate output: show the current request if active, or count of queued
+			// Populate output with the single current/last request
 			requests.clear();
-			if (current_req_active and not current_req.id.empty()) {
-				requests.push_back(current_req);
-			}
-			// If no current active request but there are queued ones, add a placeholder
-			if (requests.empty() and active_count > 0) {
-				lms_request_info placeholder;
-				placeholder.id = std::to_string(active_count) + " active";
-				placeholder.active = true;
-				requests.push_back(placeholder);
+			if (has_cur) {
+				// Carry forward rolling gen estimate for in-flight generation display
+				if (cur.phase == 2 and cur.generation_tps == 0 and last_gen_tps > 0)
+					cur.generation_tps = last_gen_tps;
+				requests.push_back(cur);
 			}
 		}
 	}
@@ -3455,15 +3467,17 @@ namespace Lms {
 		string log_path = get_log_path();
 		parse_log_requests(log_path, current_lms.active_requests);
 
-		// Fallback: detect active requests from model status in lms ps --json
+		// Fallback: if the log parser has no current request but a model reports
+		// active processing (lms ps --json status != idle), show a lightweight indicator.
 		if (current_lms.active_requests.empty()) {
 			for (const auto& m : current_lms.models) {
 				if (m.status != "idle" or m.queued > 0) {
 					lms_request_info req;
-					req.id = m.name;
+					req.id = "active";
 					req.active = true;
+					req.phase = 2;  // assume generating (prefill is usually too fast to catch)
 					if (m.queued > 0)
-						req.completion_tokens = m.queued;  // abuse field for queued count
+						req.completion_tokens = m.queued;
 					current_lms.active_requests.push_back(req);
 					break;
 				}

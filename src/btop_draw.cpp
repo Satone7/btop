@@ -1613,28 +1613,41 @@ namespace Lms {
 		}
 		line++;
 
-		//? Active request status
+		//? Active request status with phase detail
 		{
 			string s;
+			const string sep = Theme::c("title") + " \xe2\x94\x82 ";  // │
 			if (not lms.active_requests.empty()) {
 				const auto& req = lms.active_requests.back();
-				string label = req.id.substr(0, 24);
-				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + label;
-				if (req.active) {
-					if (req.prompt_progress > 0 and req.prompt_progress < 1.0) {
-						int pct = (int)(req.prompt_progress * 100);
-						s += Theme::c("title") + " \xe2\x94\x82 Prefill: " + Theme::c("main_fg") + std::to_string(pct) + "%";
-					} else if (req.generation_tps > 0) {
-						s += Theme::c("title") + " \xe2\x94\x82 " + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
-					} else {
-						s += Theme::c("title") + " \xe2\x94\x82 " + Theme::c("lms_busy") + "Processing";
-					}
-				} else {
-					s += Theme::c("title") + " \xe2\x94\x82 Completed: "
-						+ Theme::c("main_fg") + std::to_string(req.completion_tokens) + " tokens";
-					if (req.generation_tps > 0) {
-						s += Theme::c("title") + " @ " + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
-					}
+				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + req.id.substr(0, 16) + Fx::ub;
+
+				if (req.phase == 1) {
+					//? Prefilling: show prefill progress + input tokens
+					int pct = (int)(req.prompt_progress * 100);
+					s += sep + Theme::c("title") + "Prefill " + Theme::c("main_fg") + std::to_string(pct) + "%";
+					if (req.prompt_tokens > 0)
+						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+				} else if (req.phase == 2) {
+					//? Generating: show input tokens + generation rate
+					if (req.prompt_tokens > 0)
+						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+					if (req.prompt_tps > 0)
+						s += sep + Theme::c("title") + "prefill " + Theme::c("main_fg") + std::to_string((int)req.prompt_tps) + " tok/s";
+					s += sep + Theme::c("lms_status") + "gen ";
+					if (req.generation_tps > 0)
+						s += Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+					else
+						s += Theme::c("main_fg") + "...";
+				} else if (req.phase == 3) {
+					//? Done: show input/output tokens + generation rate
+					if (req.prompt_tokens > 0)
+						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+					if (req.completion_tokens > 0)
+						s += sep + Theme::c("title") + "out: " + Theme::c("main_fg") + std::to_string(req.completion_tokens) + " tok";
+					if (req.generation_tps > 0)
+						s += sep + Theme::c("title") + "@" + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+				} else if (req.active) {
+					s += sep + Theme::c("lms_busy") + "Processing";
 				}
 			} else if (not lms.models.empty() and lms.models[0].queued > 0) {
 				s += Theme::c("lms_busy") + "Requests queued: " + Theme::c("main_fg") + std::to_string(lms.models[0].queued);
