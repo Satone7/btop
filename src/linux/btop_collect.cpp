@@ -3273,8 +3273,8 @@ namespace Lms {
 			for (auto it = slots.begin(); it != slots.end(); ) {
 				auto dt = done_times.find(it->first);
 				if (it->second.phase == 3 and dt != done_times.end() and (now - dt->second) > 6000) {
+					done_times.erase(it->first);
 					it = slots.erase(it);
-					done_times.erase(it == slots.begin() ? done_times.end() : prev(done_times.end()));
 				} else {
 					++it;
 				}
