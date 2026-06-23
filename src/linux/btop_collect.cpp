@@ -3533,6 +3533,19 @@ namespace Lms {
 		  }
 		}
 
+		// Trigger resize when the active-request display count changes (the box height grows or
+		// shrinks with up to 4 expanded request lines; either direction leaves stale content /
+		// border lines outside the new bounds that only a full redraw clears).
+		{ static int last_req_lines = 0;
+		  int req_n = (int)current_lms.active_requests.size();
+		  int req_lines = (req_n == 0) ? 0 : (req_n > 4 ? 1 : req_n);
+		  if (req_lines != last_req_lines and was_found) {
+			Global::resized = true;
+			Input::interrupt();
+		  }
+		  last_req_lines = req_lines;
+		}
+
 		if (not was_found) {
 			found = true;
 			was_found = true;
