@@ -4,7 +4,7 @@
 
 Add an **LMS (LM Studio) monitoring window** to btop, displaying real-time information about a locally running LM Studio server:
 - Server status, port, and uptime
-- Active request tracking (prompt processing, token generation speed)
+- Active request tracking — up to 4 concurrent requests shown one per line (id + phase detail), folding to an `Nx concurrent` summary beyond 4
 - Loaded models with **configured context window** (`[ctx: NK]`) and TTL (time-to-live) countdown
 - Duplicate model instances collapsed into one line with a `×N` count
 - Request queue status
@@ -75,3 +75,5 @@ Stored in `.env` at project root: `LMS_API_KEY=sk-lm-5lD5yahH:mXzbAP5SDVc2LtoSMv
 5. **Concurrent request tracking** — per-slot state keyed by LM Studio slot id (0..N) supports concurrent in-flight requests; eval-time lines (which carry no slot id) are attributed to the next releasing slot. (commit 248ffb2)
 6. **Segfault in slot-expire loop** — guarded the slot-expiry iteration against iterator invalidation. (commit 6183988)
 7. **Completed request lingering** — completed requests are cleared after a short delay instead of remaining on screen. (commit e590c56)
+8. **Expanded active-request display** — up to 4 concurrent requests are shown one line each (id + prefill/generate/done detail); beyond 4 they fold to an `Nx concurrent` summary. Requests are sorted by id before rendering, since the request list is rebuilt from an unordered_map each cycle. The box height reserves one line per expanded request. (commit d8794e2)
+9. **Stale content on box height change** — expanding/collapsing the request list resizes the LMS box; btop only clears the lines it draws, so a height change left stale border/content outside the new bounds. A full redraw (`Global::resized`) is now triggered when the active-request display count changes, mirroring the model-count resize trigger. (commit bb4f2f7)
