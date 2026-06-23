@@ -1613,53 +1613,78 @@ namespace Lms {
 		}
 		line++;
 
-		//? Active request status with phase detail
+		//? Active request status — expand up to 4 concurrent requests, fold beyond that
 		{
-			string s;
-			const string sep = Theme::c("title") + " \xe2\x94\x82 ";  // │
-			if (not lms.active_requests.empty()) {
-				// Concurrent count prefix (if more than one in-flight)
-				int active = lms.active_request_count;
-				if (active > 1)
-					s += Theme::c("lms_busy") + Fx::b + std::to_string(active) + "x " + Fx::ub + Theme::c("title") + "concurrent ";
-
-				const auto& req = lms.active_requests.back();
-				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + req.id.substr(0, 12) + Fx::ub;
-
+			// Per-request phase detail (prefill / generate / done), shared by expand + fold paths
+			auto req_detail = [&](const lms_request_info& req) -> string {
+				const string sep = Theme::c("title") + " \xe2\x94\x82 ";  // │
+				string d;
 				if (req.phase == 1) {
 					//? Prefilling: show prefill progress + input tokens
 					int pct = (int)(req.prompt_progress * 100);
-					s += sep + Theme::c("title") + "Prefill " + Theme::c("main_fg") + std::to_string(pct) + "%";
+					d += sep + Theme::c("title") + "Prefill " + Theme::c("main_fg") + std::to_string(pct) + "%";
 					if (req.prompt_tokens > 0)
-						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+						d += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
 				} else if (req.phase == 2) {
 					//? Generating: show input tokens + generation rate
 					if (req.prompt_tokens > 0)
-						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
-					s += sep + Theme::c("lms_status") + "gen ";
+						d += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+					d += sep + Theme::c("lms_status") + "gen ";
 					if (req.generation_tps > 0)
-						s += Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+						d += Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
 					else
-						s += Theme::c("main_fg") + "...";
+						d += Theme::c("main_fg") + "...";
 				} else if (req.phase == 3) {
 					//? Done: show input/output tokens + generation rate
 					if (req.prompt_tokens > 0)
-						s += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
+						d += sep + Theme::c("title") + "in: " + Theme::c("main_fg") + std::to_string(req.prompt_tokens) + " tok";
 					if (req.completion_tokens > 0)
-						s += sep + Theme::c("title") + "out: " + Theme::c("main_fg") + std::to_string(req.completion_tokens) + " tok";
+						d += sep + Theme::c("title") + "out: " + Theme::c("main_fg") + std::to_string(req.completion_tokens) + " tok";
 					if (req.generation_tps > 0)
-						s += sep + Theme::c("title") + "@" + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
+						d += sep + Theme::c("title") + "@" + Theme::c("main_fg") + std::to_string((int)req.generation_tps) + " tok/s";
 				} else if (req.active) {
-					s += sep + Theme::c("lms_busy") + "Processing";
+					d += sep + Theme::c("lms_busy") + "Processing";
 				}
-			} else if (not lms.models.empty() and lms.models[0].queued > 0) {
-				s += Theme::c("lms_busy") + "Requests queued: " + Theme::c("main_fg") + std::to_string(lms.models[0].queued);
+				return d;
+			};
+
+			const auto& reqs = lms.active_requests;
+			int n = (int)reqs.size();
+			if (n == 0) {
+				string s;
+				if (not lms.models.empty() and lms.models[0].queued > 0)
+					s += Theme::c("lms_busy") + "Requests queued: " + Theme::c("main_fg") + std::to_string(lms.models[0].queued);
+				else
+					s += Theme::c("lms_idle") + "No active requests";
+				write_line(line, 2, s);
+				line++;
+			} else if (n <= 4) {
+				// Expand: one line per request. active_requests is rebuilt from an
+				// unordered_map each cycle, so sort by id for a stable, flicker-free order.
+				vector<const lms_request_info*> ordered;
+				for (const auto& r : reqs) ordered.push_back(&r);
+				std::sort(ordered.begin(), ordered.end(),
+					[](const lms_request_info* a, const lms_request_info* b) { return a->id < b->id; });
+				for (const auto* r : ordered) {
+					if (line + 1 >= height) break;  // respect box bounds (leave room for border)
+					string s = Theme::c("title") + "Request: "
+						+ Theme::c("lms_busy") + Fx::b + r->id.substr(0, 12) + Fx::ub;
+					s += req_detail(*r);
+					write_line(line, 2, s);
+					line++;
+				}
 			} else {
-				s += Theme::c("lms_idle") + "No active requests";
+				// Fold (>4 concurrent): summary count + the most recent request's detail
+				int active = lms.active_request_count;
+				string s = Theme::c("lms_busy") + Fx::b + std::to_string(active) + "x " + Fx::ub
+					+ Theme::c("title") + "concurrent ";
+				const auto& req = reqs.back();
+				s += Theme::c("title") + "Request: " + Theme::c("lms_busy") + Fx::b + req.id.substr(0, 12) + Fx::ub;
+				s += req_detail(req);
+				write_line(line, 2, s);
+				line++;
 			}
-			write_line(line, 2, s);
 		}
-		line++;
 
 		//? Models loaded header
 		//? Count unique model names (LM Studio may report multiple instances per model)
@@ -2446,7 +2471,9 @@ namespace Draw {
 		int lms_height = 0;
 		if (Lms::shown and Lms::found) {
 			lms_height = max(Lms::min_height, 4 + (int)Lms::current_lms.models.size() * 2);
-			if (not Lms::current_lms.active_requests.empty()) lms_height += 1;
+			//? Reserve one line per expanded request (up to 4); fold to a single summary line beyond that
+			{ int req_n = (int)Lms::current_lms.active_requests.size();
+			  lms_height += (req_n == 0) ? 0 : (req_n > 4 ? 1 : req_n); }
 			lms_height = min(lms_height, 12);
 		}
 
